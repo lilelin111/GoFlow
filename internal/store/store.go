@@ -67,10 +67,12 @@ func (s *Store) CreateWorkflow(ctx context.Context, input WorkflowInput) (int64,
 	taskIDs := make(map[string]int64, len(input.Tasks))
 	for _, task := range input.Tasks {
 		executer := task.Executor
+		//检查执行器是否为空
 		if executer == "" {
 			executer = "echo"
 		}
 		config := task.Config
+		//检查配置参数是否为0
 		if len(config) == 0 {
 			config = json.RawMessage(`{}`)
 		}
@@ -89,7 +91,7 @@ func (s *Store) CreateWorkflow(ctx context.Context, input WorkflowInput) (int64,
 			}
 		}
 	}
-	return workflowID, tx.Commit(ctx)
+	return workflowID, tx.Commit(ctx) //保存
 }
 
 // 检测任务key不重复且依赖存在，检测循环依赖
@@ -120,6 +122,7 @@ func validateDAG(tasks []TaskSpec) error {
 	}
 	state := make(map[string]uint8)
 	var visit func(string) error
+	//dfs检测循环依赖
 	visit = func(key string) error {
 		switch state[key] {
 		case 1:
@@ -136,6 +139,7 @@ func validateDAG(tasks []TaskSpec) error {
 		state[key] = 2
 		return nil
 	}
+	//进入dfs
 	for key := range byKey {
 		if err := visit(key); err != nil {
 			return err
@@ -196,4 +200,58 @@ func (s *Store) CreateSchedule(ctx context.Context, workflowID int64, expression
 		return time.Time{}, err
 	}
 	return next, nil
+}
+func (s *Store) CreateDueRuns(ctx context.Context, now time.Time) error {
+	tx, err := s.db.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	rows, err := tx.Query(ctx, `
+		SELECT id, workflow_id, cron_expr
+		FROM schedules
+		WHERE enabled = TRUE
+		  AND next_run_at <= $1
+		ORDER BY next_run_at
+		FOR UPDATE SKIP LOCKED
+		LIMIT 20
+	`, now)
+	if err != nil {
+		return err
+	}
+	type dueSchedule struct {
+		ID         int64
+		Workflow   int64
+		Expression string
+	}
+	var due []dueSchedule
+	for rows.Next() {
+		var item dueSchedule
+		if err := rows.Scan(&item.ID, &item.Workflow, &item.Expression); err != nil {
+			return err
+		}
+		due = append(due, item)
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	rows.Close()
+	for _, item := range due {
+		schedule, err := cron.ParseStandard(item.Expression)
+		if err != nil {
+			return err
+		}
+		if _, err := startRunTx(ctx, tx, item.Workflow, "cron"); err != nil {
+			return err
+		}
+		_, err = tx.Exec(ctx, `UPDATE schedules SET next_run_at = $1 WHERE id = $2`, schedule.Next(now), item.ID)
+		if err != nil {
+			return err
+		}
+	}
+	return tx.Commit(ctx)
+}
+func (s *Store) ClaimTask(ctx context.Context, workflowID string, ) (*ClaimedTask, error) {
+	var task ClaimedTask
+	
 }
