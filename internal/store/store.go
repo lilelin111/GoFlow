@@ -34,7 +34,7 @@ type WorkflowInput struct {
 // ClaimedTask 成功领取的任务
 type ClaimedTask struct {
 	TaskRunID     int64  //任务运行的ID
-	WorkflowRunID int64  //工作流实例ID，全脸整个流程
+	WorkflowRunID int64  //工作流实例ID，关联整个流程
 	TaskID        int64  //静态任务的ID
 	Executor      string //执行器类型，根据这个判断执行逻辑
 	Config        []byte //反序列化为具体结构
@@ -147,6 +147,8 @@ func validateDAG(tasks []TaskSpec) error {
 	}
 	return nil
 }
+
+// 创建工作流和任务运行记录
 func startRunTx(ctx context.Context, tx pgx.Tx, workflowID int64, triggerType string) (int64, error) {
 	var runID int64
 	err := tx.QueryRow(ctx, `
@@ -159,7 +161,6 @@ func startRunTx(ctx context.Context, tx pgx.Tx, workflowID int64, triggerType st
 	}
 	// 使用一条 SQL 语句，从 workflow_tasks 表中查出该工作流的所有任务
 	// 并为每个任务在 task_runs 表中插入一条运行记录
-	//
 	// 核心逻辑：通过 CASE WHEN 判断任务是否有依赖
 	// - 如果 task_dependencies 表中存在该任务的依赖记录 → 状态为 'waiting'
 	// - 如果不存在依赖记录 → 状态为 'ready'
@@ -169,12 +170,16 @@ func startRunTx(ctx context.Context, tx pgx.Tx, workflowID int64, triggerType st
 	if err != nil {
 		return 0, err
 	}
+	//检查插入是否有效。插入行数为0则无效
 	if tag.RowsAffected() == 0 {
 		return 0, fmt.Errorf("workflow %d has no tasks", workflowID)
 	}
 	return runID, nil
 }
-func (s *Store) startRun(ctx context.Context, workflowID int64, triggerType string) (int64, error) {
+
+// 触发工作流
+func (s *Store) StartRun(ctx context.Context, workflowID int64, triggerType string) (int64, error) {
+	//开启数据库
 	tx, err := s.db.Begin(ctx)
 	if err != nil {
 		return 0, err
@@ -186,11 +191,14 @@ func (s *Store) startRun(ctx context.Context, workflowID int64, triggerType stri
 	}
 	return runID, tx.Commit(ctx)
 }
+
+// CreateSchedule 校验时间合法性，计算下一次执行时间
 func (s *Store) CreateSchedule(ctx context.Context, workflowID int64, expression string) (time.Time, error) {
 	schedule, err := cron.ParseStandard(expression)
 	if err != nil {
 		return time.Time{}, err
 	}
+	//计算下次执行的时间
 	next := schedule.Next(time.Now().UTC())
 	_, err = s.db.Exec(ctx, `
 		INSERT INTO schedules(workflow_id, cron_expr, next_run_at)
@@ -201,6 +209,9 @@ func (s *Store) CreateSchedule(ctx context.Context, workflowID int64, expression
 	}
 	return next, nil
 }
+
+// CreateDueRuns 扫描到期的 Cron 配置并创建运行记录。
+// 使用 FOR UPDATE SKIP LOCKED 防止多个调度器重复处理同一条配置
 func (s *Store) CreateDueRuns(ctx context.Context, now time.Time) error {
 	tx, err := s.db.Begin(ctx)
 	if err != nil {
@@ -220,13 +231,14 @@ func (s *Store) CreateDueRuns(ctx context.Context, now time.Time) error {
 		return err
 	}
 	type dueSchedule struct {
-		ID         int64
-		Workflow   int64
-		Expression string
+		ID         int64  //标识符
+		Workflow   int64  //所绑定的工作流ID
+		Expression string //下一次执行的时间
 	}
 	var due []dueSchedule
 	for rows.Next() {
 		var item dueSchedule
+		//添加到结构体的对应字段里
 		if err := rows.Scan(&item.ID, &item.Workflow, &item.Expression); err != nil {
 			return err
 		}
@@ -251,7 +263,165 @@ func (s *Store) CreateDueRuns(ctx context.Context, now time.Time) error {
 	}
 	return tx.Commit(ctx)
 }
-func (s *Store) ClaimTask(ctx context.Context, workflowID string, ) (*ClaimedTask, error) {
+
+// ClaimTask 拿不同的任务
+func (s *Store) ClaimTask(ctx context.Context, workerID string) (*ClaimedTask, error) {
 	var task ClaimedTask
-	
+	err := s.db.QueryRow(ctx, `
+		WITH picked AS (
+			SELECT
+				tr.id AS task_run_id,
+				tr.workflow_run_id,
+				tr.task_id,
+				t.executor,
+				t.config
+			FROM task_runs tr
+			JOIN workflow_tasks t ON t.id = tr.task_id
+			WHERE tr.status = 'ready'
+			  AND tr.available_at <= now()
+			ORDER BY tr.available_at
+			FOR UPDATE OF tr SKIP LOCKED
+			LIMIT 1
+		)
+		UPDATE task_runs tr
+		SET
+			status = 'running',
+			lease_owner = $1,
+			lease_expires_at = now() + interval '60 seconds',
+			attempts = attempts + 1,
+			started_at = COALESCE(tr.started_at, now())
+		FROM picked p
+		WHERE tr.id = p.task_run_id
+		RETURNING
+			tr.id,
+			p.workflow_run_id,
+			p.task_id,
+			p.executor,
+			p.config
+	`, workerID).Scan(
+		&task.TaskRunID,
+		&task.WorkflowRunID,
+		&task.TaskID,
+		&task.Executor,
+		&task.Config,
+	)
+	//errors.Is：Go 标准库的错误比较函数
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	task.LeaseOwner = workerID
+	return &task, nil
+}
+
+// CompleteTask 将任务标记为成功，并解锁接下来的任务
+func (s *Store) CompleteTask(ctx context.Context, task ClaimedTask, output string) error {
+	tx, err := s.db.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	//标记当前任务为成功
+	tag, err := tx.Exec(ctx, `
+		UPDATE task_runs
+		SET
+			status = 'succeeded',
+			output = $2,
+			finished_at = now(),
+			lease_owner = NULL,
+			lease_expires_at = NULL
+		WHERE id = $1
+		  AND status = 'running'
+		  AND lease_owner = $3
+	`, task.TaskRunID, output, task.LeaseOwner)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return fmt.Errorf("task run %d is no longer owned by worker", task.TaskRunID)
+		//如果任务的前置已经完成就ready
+		_, err = tx.Exec(ctx, `
+		UPDATE task_runs child
+		SET
+			status = 'ready',
+			available_at = now()
+		WHERE child.workflow_run_id = $1
+		  AND child.status = 'waiting'
+		  AND EXISTS (
+			  SELECT 1
+			  FROM task_dependencies d
+			  WHERE d.task_id = child.task_id
+		  )
+		  AND (
+			  SELECT count(*)
+			  FROM task_dependencies d
+			  WHERE d.task_id = child.task_id
+		  ) = (
+			  SELECT count(*)
+			  FROM task_dependencies d
+			  JOIN task_runs dependency_run
+				ON dependency_run.workflow_run_id = child.workflow_run_id
+			   AND dependency_run.task_id = d.depends_on_task_id
+			  WHERE d.task_id = child.task_id
+				AND dependency_run.status = 'succeeded'
+		  )
+	`, task.WorkflowRunID)
+		if err != nil {
+			return err
+		}
+		//检查整个工作流是否完成
+		_, err = tx.Exec(ctx, `
+		UPDATE workflow_runs wr
+		SET
+			status = 'succeeded',
+			finished_at = now()
+		WHERE wr.id = $1
+		  AND NOT EXISTS (
+			  SELECT 1
+			  FROM task_runs tr
+			  WHERE tr.workflow_run_id = wr.id
+				AND tr.status <> 'succeeded'
+		  )
+	`, task.WorkflowRunID)
+		if err != nil {
+			return err
+		}
+	}
+	return tx.Commit(ctx)
+}
+func (s *Store) FailTask(ctx context.Context, task ClaimedTask, taskError error) error {
+	tx, err := s.db.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	tag, err := tx.Exec(ctx, `
+		UPDATE task_runs
+		SET
+			status = 'failed',
+			taskError = $2,
+			finished_at = now(),
+			lease_owner = NULL,
+			lease_expires_at = NULL
+		WHERE id = $1
+		  AND status = 'running'
+		  AND lease_owner = $3
+	`, task.TaskRunID, taskError, task.LeaseOwner)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return fmt.Errorf("task run %d is no longer owned by worker", task.TaskRunID)
+	}
+	_, err = tx.Exec(ctx, `
+		UPDATE workflow_runs
+		SET status = 'failed', finished_at = now()
+		WHERE id = $1
+	`, task.WorkflowRunID)
+	if err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }
