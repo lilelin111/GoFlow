@@ -36,6 +36,8 @@ func (w *Worker) Run(ctx context.Context) {
 		}
 	}
 }
+
+// 根据任务配置出执行结果可能是错误返回
 func (w *Worker) execute(ctx context.Context, task store.ClaimedTask) (string, error) {
 	switch task.Executor {
 	case "echo":

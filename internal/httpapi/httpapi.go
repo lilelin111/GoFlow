@@ -19,7 +19,7 @@ type WorkflowStore interface {
 	CreateSchedule(ctx context.Context, workflowID int64, expression string) (time.Time, error)
 }
 
-var _workflowStore = (*store.Store)(nil)
+var _ WorkflowStore = (*store.Store)(nil)
 
 type API struct {
 	store WorkflowStore
@@ -32,8 +32,8 @@ func (a *API) Routes() http.Handler {
 	router := chi.NewRouter()
 	router.Post("/workflows", a.createWorkflow)
 	router.Post("/workflows/{id}/runs", a.manualRun)
-	router.Post("/workflowa/{id}/schedules", a.createSchedule)
-	router.Get(".healthz", a.health)
+	router.Post("/workflows/{id}/schedules", a.createSchedule)
+	router.Get("/healthz", a.health)
 	return router
 }
 func writeJSON(w http.ResponseWriter, statusCode int, value any) {
@@ -65,6 +65,7 @@ func (a *API) createWorkflow(w http.ResponseWriter, r *http.Request) {
 	workflowID, err := a.store.CreateWorkflow(r.Context(), input)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
+		return
 	}
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"workflow_id": workflowID,
@@ -73,7 +74,7 @@ func (a *API) createWorkflow(w http.ResponseWriter, r *http.Request) {
 func ParseID(r *http.Request, name string) (int64, error) {
 	raw := chi.URLParam(r, name)
 	id, err := strconv.ParseInt(raw, 10, 64)
-	if err != nil || id < 0 {
+	if err != nil || id <= 0 {
 		return 0, fmt.Errorf("invalid %s %s", name, raw)
 	}
 	return id, nil

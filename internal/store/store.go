@@ -77,7 +77,7 @@ func (s *Store) CreateWorkflow(ctx context.Context, input WorkflowInput) (int64,
 			config = json.RawMessage(`{}`)
 		}
 		var taskID int64
-		err = tx.QueryRow(ctx, `INSERT INTO workflow_tasks(workflow_id, task_id, config) VALUES($1, $2, $3,$4::jsonb) RETURNING id`, workflowID, task.Key, executer, string(config)).Scan(&taskID)
+		err = tx.QueryRow(ctx, `INSERT INTO workflow_tasks(workflow_id, task_key,executor,config) VALUES($1, $2, $3,$4::jsonb) RETURNING id`, workflowID, task.Key, executer, string(config)).Scan(&taskID)
 		if err != nil {
 			return 0, err
 		}
@@ -166,7 +166,8 @@ func startRunTx(ctx context.Context, tx pgx.Tx, workflowID int64, triggerType st
 	// - 如果不存在依赖记录 → 状态为 'ready'
 	//
 	// 这种写法比在 Go 代码里循环查询更高效，只需要一次数据库交互
-	tag, err := tx.Exec(ctx, `INSERT INTO task_runs(workflow_run_id,task_id,status) SELECT $1,t.id,CASE  WHEN EXISTS(SELECT 1 FROM  task_dependencies d WHERE d.task_id=t.id) THEN 'waiting' ELSE 'ready' END FROM workflow_tasks t WHERE t.workflow_task t WHERE t.workflow_id=$2`, runID, workflowID)
+	tag, err := tx.Exec(ctx, `INSERT INTO task_runs(workflow_run_id,task_id,status) SELECT $1,t.id,CASE  WHEN EXISTS(SELECT 1 FROM  task_dependencies d WHERE d.task_id=t.id) THEN 'waiting' ELSE 'ready' END FROM workflow_tasks t 
+                                                                                                                                                                                WHERE t.workflow_id=$2`, runID, workflowID)
 	if err != nil {
 		return 0, err
 	}
@@ -177,7 +178,7 @@ func startRunTx(ctx context.Context, tx pgx.Tx, workflowID int64, triggerType st
 	return runID, nil
 }
 
-// 触发工作流
+// StartRun 触发工作流
 func (s *Store) StartRun(ctx context.Context, workflowID int64, triggerType string) (int64, error) {
 	//开启数据库
 	tx, err := s.db.Begin(ctx)
@@ -336,13 +337,15 @@ func (s *Store) CompleteTask(ctx context.Context, task ClaimedTask, output strin
 		  AND status = 'running'
 		  AND lease_owner = $3
 	`, task.TaskRunID, output, task.LeaseOwner)
+
 	if err != nil {
 		return err
 	}
 	if tag.RowsAffected() == 0 {
 		return fmt.Errorf("task run %d is no longer owned by worker", task.TaskRunID)
-		//如果任务的前置已经完成就ready
-		_, err = tx.Exec(ctx, `
+	}
+	//如果任务的前置已经完成就ready
+	_, err = tx.Exec(ctx, `
 		UPDATE task_runs child
 		SET
 			status = 'ready',
@@ -368,11 +371,11 @@ func (s *Store) CompleteTask(ctx context.Context, task ClaimedTask, output strin
 				AND dependency_run.status = 'succeeded'
 		  )
 	`, task.WorkflowRunID)
-		if err != nil {
-			return err
-		}
-		//检查整个工作流是否完成
-		_, err = tx.Exec(ctx, `
+	if err != nil {
+		return err
+	}
+	//检查整个工作流是否完成
+	_, err = tx.Exec(ctx, `
 		UPDATE workflow_runs wr
 		SET
 			status = 'succeeded',
@@ -385,10 +388,10 @@ func (s *Store) CompleteTask(ctx context.Context, task ClaimedTask, output strin
 				AND tr.status <> 'succeeded'
 		  )
 	`, task.WorkflowRunID)
-		if err != nil {
-			return err
-		}
+	if err != nil {
+		return err
 	}
+
 	return tx.Commit(ctx)
 }
 func (s *Store) FailTask(ctx context.Context, task ClaimedTask, taskError error) error {
@@ -401,7 +404,7 @@ func (s *Store) FailTask(ctx context.Context, task ClaimedTask, taskError error)
 		UPDATE task_runs
 		SET
 			status = 'failed',
-			taskError = $2,
+			error_message = $2,
 			finished_at = now(),
 			lease_owner = NULL,
 			lease_expires_at = NULL
