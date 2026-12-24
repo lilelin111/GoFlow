@@ -17,6 +17,8 @@ type WorkflowStore interface {
 	CreateWorkflow(ctx context.Context, input store.WorkflowInput) (int64, error)
 	StartRun(ctx context.Context, workflowID int64, triggerType string) (int64, error)
 	CreateSchedule(ctx context.Context, workflowID int64, expression string) (time.Time, error)
+	GetWorkflow(ctx context.Context, workflowID int64) (*store.WorkflowDetail, error)
+	GetRun(ctx context.Context, runID int64) (*store.RunDetail, error)
 }
 
 var _ WorkflowStore = (*store.Store)(nil)
@@ -30,10 +32,17 @@ func New(datastore WorkflowStore) *API {
 }
 func (a *API) Routes() http.Handler {
 	router := chi.NewRouter()
+
 	router.Post("/workflows", a.createWorkflow)
 	router.Post("/workflows/{id}/runs", a.manualRun)
 	router.Post("/workflows/{id}/schedules", a.createSchedule)
+
+	// GET 查询路由缺失时，请求会返回 chi 默认的 404 page not found。
+	router.Get("/workflows/{id}", a.getWorkflow)
+	router.Get("/runs/{id}", a.getRun)
+
 	router.Get("/healthz", a.health)
+
 	return router
 }
 func writeJSON(w http.ResponseWriter, statusCode int, value any) {

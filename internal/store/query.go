@@ -58,12 +58,20 @@ func (s *Store) GetWorkflow(ctx context.Context, workflowID int64) (*WorkflowDet
 	workflow := &WorkflowDetail{
 		Tasks: make([]WorkflowTaskDetail, 0),
 	}
-	//查询ID
-	err := s.db.QueryRow(ctx, `SELECT id, name, created, started_at, finished_at FROM workflow_tasks WHERE workflow_id = $1`, workflowID).Scan(
+	// GetWorkflow 中查询工作流主记录。
+	// name 字段只存在于 workflows 表。
+	err := s.db.QueryRow(ctx, `
+	SELECT id, name, created_at
+	FROM workflows
+	WHERE id = $1
+`, workflowID).Scan(
 		&workflow.ID,
 		&workflow.Name,
 		&workflow.CreatedAt,
 	)
+
+	// pgx.ErrNoRows 表示 SQL 执行成功，但没有 id=workflowID 的记录。
+	// 这时应转为业务层 ErrNotFound，让 HTTP 返回 404。
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -71,7 +79,13 @@ func (s *Store) GetWorkflow(ctx context.Context, workflowID int64) (*WorkflowDet
 		return nil, err
 	}
 	//查询工作流的任务
-	rows, err := s.db.Query(ctx, `SELECT id, task_key, executor, config ::text FROM workflow_tasks WHERE workflow_id = $1 ORDER BY id`, workflowID)
+	rows, err := s.db.Query(ctx,
+		`SELECT id, task_key, 
+       executor, config ::text
+		FROM workflow_tasks                      
+        WHERE workflow_id = $1 
+        ORDER BY id`,
+		workflowID)
 	if err != nil {
 		return nil, err
 	}
@@ -125,14 +139,32 @@ func (s *Store) GetWorkflow(ctx context.Context, workflowID int64) (*WorkflowDet
 	return workflow, nil
 }
 
+// GetRun 按运行 ID 查询工作流状态和所有任务执行状态。
 func (s *Store) GetRun(ctx context.Context, runID int64) (*RunDetail, error) {
 	run := &RunDetail{
 		Tasks: make([]TaskRunDetail, 0),
 	}
+	// finished_at 在运行期间为 NULL，所以使用 sql.NullTime。
 	var finishedAt sql.NullTime
-	err := s.db.QueryRow(
-		ctx,
-		"SELECT id,workflow_id,trigger_type,status,created_at,finished_at FROM run_tasks WHERE run_id = $1", runID).Scan(&run.ID, &run.WorkflowID, &run.TriggerType, &run.Status, &run.CreatedAt, &finishedAt)
+
+	err := s.db.QueryRow(ctx, `
+	SELECT
+		id,
+		workflow_id,
+		trigger_type,
+		status,
+		created_at,
+		finished_at
+	FROM workflow_runs
+	WHERE id = $1
+`, runID).Scan(
+		&run.ID,
+		&run.WorkflowID,
+		&run.TriggerType,
+		&run.Status,
+		&run.CreatedAt,
+		&finishedAt,
+	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -165,6 +197,7 @@ func (s *Store) GetRun(ctx context.Context, runID int64) (*RunDetail, error) {
 	}
 	defer rows.Close()
 	for rows.Next() {
+		// 这些字段在数据库中允许为 NULL，先扫描到可空类型。
 		var task TaskRunDetail
 		var output sql.NullString
 		var errorMessage sql.NullString
@@ -184,6 +217,7 @@ func (s *Store) GetRun(ctx context.Context, runID int64) (*RunDetail, error) {
 		); err1 != nil {
 			return nil, err1
 		}
+		// 只有数据库值有效时才转换成 JSON 指针字段。
 		if output.Valid {
 			value := output.String
 			task.Output = new(value)
